@@ -1,0 +1,12 @@
+/build/
+/build-*/
+/cmake-build-*/
+/.agents/
+/.cache/
+/.codex/
+/.vs/
+/.vscode/
+/.idea/
+/*.ncu-rep
+/*.nsys-rep
+/*.sqlite
