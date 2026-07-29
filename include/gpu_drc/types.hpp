@@ -37,6 +37,13 @@ struct Violation {
     }
 };
 
+GPU_DRC_HOST_DEVICE inline Violation canonicalViolation(
+    std::uint32_t first,
+    std::uint32_t second) {
+    return first < second ? Violation{first, second}
+                          : Violation{second, first};
+}
+
 // Prepared representation returned by buildSpatialGrid(). Its public storage
 // supports direct inspection and transfer, but checker calls require these
 // fields to remain unmodified so the offset, ordering, and cell invariants hold.

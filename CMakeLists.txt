@@ -46,6 +46,9 @@ add_library(cudrc_core
     src/geometry.cpp
     src/cpu_checker.cpp
     src/result_validation.cpp
+    src/gpu_grid_kernels.cu
+    src/gpu_grid_builder.cu
+    src/gpu_checker_kernels.cu
     src/gpu_checker.cu
 )
 target_include_directories(cudrc_core PUBLIC include)

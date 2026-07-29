@@ -28,10 +28,8 @@ struct CollectCandidate {
         if (violates) {
             const std::uint32_t second_original_id =
                 original_ids[second_index];
-            result->violations.push_back(
-                first_original_id < second_original_id
-                    ? Violation{first_original_id, second_original_id}
-                    : Violation{second_original_id, first_original_id});
+            result->violations.push_back(canonicalViolation(
+                first_original_id, second_original_id));
         }
     }
 };

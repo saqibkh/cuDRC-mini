@@ -16,6 +16,24 @@ namespace {
 
 constexpr int kCtestSkip = 77;
 
+void checkOptimizedResults(
+    const std::vector<gpu_drc::Violation>& expected,
+    const gpu_drc::SpatialGrid& grid,
+    const gpu_drc::GpuPipelineComparison& actual,
+    const std::string& name) {
+    gpu_drc::requireEqualViolations(expected, actual.two_pass.violations,
+                                    name + " two-pass GPU checker");
+    gpu_drc::requireEqualViolations(expected, actual.warp_append.violations,
+                                    name + " warp-append GPU checker");
+    test_support::require(
+        actual.candidate_pair_capacity == gpu_drc::countCandidatePairs(grid),
+        name + " GPU candidate capacity differs from the CPU grid");
+    test_support::require(actual.cell_size == grid.cell_size &&
+                              actual.columns == grid.columns &&
+                              actual.rows == grid.rows,
+                          name + " GPU grid dimensions differ from CPU");
+}
+
 void checkLayout(const gpu_drc::Layout& layout,
                  std::int32_t spacing,
                  const std::string& name) {
@@ -24,14 +42,25 @@ void checkLayout(const gpu_drc::Layout& layout,
     const std::vector<gpu_drc::Violation> expected =
         gpu_drc::bruteForceCheck(layout.rectangles, spacing);
     const gpu_drc::GpuPipelineComparison actual =
-        gpu_drc::compareGpuPipelines(grid, spacing, 2);
-    gpu_drc::requireEqualViolations(expected, actual.two_pass.violations,
-                                    name + " two-pass GPU checker");
-    gpu_drc::requireEqualViolations(expected, actual.warp_append.violations,
-                                    name + " warp-append GPU checker");
-    test_support::require(
-        actual.candidate_pair_capacity == gpu_drc::countCandidatePairs(grid),
-        name + " warp-append capacity differs from grid candidate count");
+        gpu_drc::compareGpuPipelines(layout, spacing, 2, true);
+    checkOptimizedResults(expected, grid, actual, name);
+    test_support::require(actual.naive_all_pairs.has_value(),
+                          name + " did not run the naive GPU checker");
+    gpu_drc::requireEqualViolations(
+        expected, actual.naive_all_pairs->violations,
+        name + " naive all-pairs GPU checker");
+}
+
+void checkUploadedGrid(const gpu_drc::Layout& layout,
+                       std::int32_t spacing,
+                       const std::string& name) {
+    const gpu_drc::SpatialGrid grid =
+        gpu_drc::buildSpatialGrid(layout, spacing);
+    const std::vector<gpu_drc::Violation> expected =
+        gpu_drc::bruteForceCheck(layout.rectangles, spacing);
+    const gpu_drc::GpuPipelineComparison actual =
+        gpu_drc::compareGpuPipelines(grid, spacing, 1);
+    checkOptimizedResults(expected, grid, actual, name);
 }
 
 }  // namespace
@@ -64,6 +93,7 @@ int main() {
             {68, 62, 72, 66}, {0, 90, 80, 100},
         };
         checkLayout(boundaries, 3, "boundary and unequal-extent layout");
+        checkUploadedGrid(boundaries, 3, "host-grid upload compatibility");
 
         gpu_drc::Layout three_by_three{};
         three_by_three.width = 90;
@@ -85,6 +115,17 @@ int main() {
         no_violations.height = 10;
         no_violations.rectangles = {{0, 0, 1, 1}, {4, 0, 5, 1}};
         checkLayout(no_violations, 2, "candidate layout with no violations");
+
+        gpu_drc::Layout sparse{};
+        sparse.width = 512;
+        sparse.height = 256;
+        sparse.rectangles = {
+            {50, 50, 54, 54},
+            {250, 50, 254, 54},
+            {253, 50, 257, 54},
+            {500, 240, 504, 244},
+        };
+        checkLayout(sparse, 3, "sparse layout with empty-cell runs");
 
         gpu_drc::Layout dense{};
         dense.width = 10;

@@ -1,110 +1,242 @@
 # cuDRC-mini
 
-cuDRC-mini is a focused C++17/CUDA example of minimum-spacing verification for
-axis-aligned layout rectangles. It is a geometry and parallel-algorithm project,
-not a replacement for a production design-rule checker: it supports one layer,
-one rule, rectangles, and generated input.
+cuDRC-mini is a compact C++17/CUDA implementation of one design-rule-checking
+problem: find every pair of axis-aligned rectangles whose Euclidean
+edge-to-edge distance is smaller than a required spacing.
 
-The project keeps the correctness-critical candidate traversal and distance
-predicate shared between CPU and GPU code. A quadratic checker remains as an
-independent oracle for small tests, while the benchmark exercises exact-size
-count/scan/write and one-pass warp-aggregated output compaction.
+The default benchmark compares complete, independent CPU and GPU paths. The GPU
+receives the raw rectangles and constructs its own uniform spatial index; it
+does not reuse the CPU index. Two optimized CUDA checkers and an opt-in,
+deliberately quadratic CUDA baseline return exact violation pairs for
+cross-validation.
 
-## Result
+This is an algorithm and benchmarking project, not a production DRC engine. It
+handles one layer, one spacing rule, and rectangles generated in memory.
 
-Measured July 29, 2026 on an AMD Ryzen 7 4800H and an AC-powered NVIDIA GeForce
-GTX 1650 Ti using GCC 16.1.1 and CUDA 13.3. The input contained one million
-deterministic rectangles, spacing 5, seed 42, and 50 GPU repetitions. The GPU
-reached P0 with a 1890 MHz SM clock and 6000 MHz memory. The NVIDIA driver
-version was not retained, so these results are historical reference data rather
-than a fully reproducible hardware report:
+## Highlights
 
-| Implementation | Time |
+- GPU-side index construction from raw rectangles using reduction, radix sort,
+  and scans—without a contended per-rectangle scatter atomic.
+- A shared host/device candidate traversal and exact 64-bit distance predicate.
+- Exact-size two-pass compaction and faster one-pass warp-aggregated append.
+- An optional all-pairs CUDA kernel with no spatial pruning, prefix scan,
+  shared-memory tiling, or warp aggregation.
+- Independent CPU/GPU grid metadata, candidate counts, and exact output sets
+  checked on every benchmark run.
+
+## Reference benchmark
+
+Measured July 29, 2026 on:
+
+- AMD Ryzen 7 4800H, 8 cores / 16 hardware threads
+- NVIDIA GeForce GTX 1650 Ti, driver 610.43.02
+- GCC 16.1.1 and CUDA 13.3
+- Release build targeting compute capability 7.5
+
+The command used one million deterministic rectangles, spacing 5, seed 42, 16
+CPU threads, and 50 timed CUDA repetitions. The table reports the median of
+five process runs for each metric; complete totals are medianed independently
+and therefore need not equal the sum of the displayed component medians.
+
+```bash
+./build/cudrc-mini 1000000 5 50 16 42
+```
+
+CPU timings:
+
+| Measurement | Time |
 |---|---:|
-| Spatial-index construction | 99.756 ms |
-| C++ spatial check, 1 thread | 98.284 ms |
-| C++ spatial check, 16 threads | 20.905 ms |
-| GPU host staging | 2.857 ms |
-| GPU upload | 4.959 ms |
-| CUDA count/scan/write | 1.611 ms |
-| CUDA warp-append | 1.342 ms |
-| Two-pass staged pipeline | 10.254 ms |
-| Warp-append staged pipeline | 9.995 ms |
+| Spatial-index construction, 1 thread | 96.316 ms |
+| Check only, 1 thread | 89.870 ms |
+| Total: 1-thread index + 1-thread check | 186.186 ms |
+| Check only, 16 threads | 18.141 ms |
+| Total: 1-thread index + 16-thread check | 114.241 ms |
 
-All implementations returned the same 688,539 violation pairs. The 3×3 spatial
-traversal reduces 499,999,500,000 possible pairs to 3,588,725 candidates; the
-older broad traversal checked 4,859,330. Division-free traversal and vector
-loads reduce the historical 2.960 ms two-pass result to 1.611 ms. Evaluating
-candidates once with warp-aggregated append reaches 1.342 ms, 1.20x faster than
-the optimized two-pass path and 2.21x faster than the historical baseline.
+CPU index construction is single-threaded. The 16-thread setting applies to
+the check only; its total therefore includes the same single-thread index time.
 
-These are reference measurements, not portable promises. On battery, the same
-machine enforced a 15 W ceiling and produced 9.799 ms two-pass and 7.630 ms
-warp-append results, demonstrating why power state must accompany GPU
-benchmarks. GPU timing excludes one-time CUDA initialization and allocation.
-The staged pipeline includes host copies into pinned staging buffers,
-host-to-device copies, checking, and result download. It excludes allocation,
-spatial-index construction, and result sorting.
+GPU timings:
 
-## Design
+| Measurement | Two-pass | Warp-append |
+|---|---:|---:|
+| Host input validation | 1.471 ms | 1.471 ms |
+| Raw-rectangle upload | 2.394 ms | 2.394 ms |
+| GPU spatial-index construction | 4.761 ms | 4.761 ms |
+| Check only, average of 50 | 1.637 ms | 1.173 ms |
+| Result download | 0.958 ms | 0.953 ms |
+| Measured total | 11.331 ms | 10.950 ms |
 
-1. A CPU-built uniform grid assigns each rectangle center to one cell.
-2. A counting pass creates cell offsets and a permutation of original IDs.
-3. Rectangles are gathered once into contiguous cell order. The prepared grid
-   owns `cell_offsets`, ordered rectangles, retained cell coordinates, and
-   their original IDs.
-4. CPU and GPU checkers use the same candidate traversal and exact predicate.
-5. The benchmark compares two GPU compaction pipelines over one uploaded grid:
-   exact-size count/scan/write and one-pass warp-aggregated append.
+The GPU-built and CPU-built grids had the same `1120 x 1120` dimensions and
+retained the same 3,588,725 candidates from 499,999,500,000 possible unordered
+pairs. Every implementation returned the same 688,539 violation pairs.
 
-Each ordered rectangle retains the cell coordinates computed during grid
-construction. Candidate traversal inspects that cell and its eight neighbors;
-the cell-size invariant proves that cells two positions apart cannot violate.
-The cell size is the maximum rectangle extent plus the indexed spacing.
-Retaining the assignment avoids coordinate division in both GPU passes.
-Ordered pairs (`second > first`) prevent duplicates, and the exact predicate
-uses 64-bit intermediate arithmetic. Rectangles are 16-byte aligned and loaded
-explicitly as four-coordinate vectors on the device.
+| Comparison | Two-pass | Warp-append |
+|---|---:|---:|
+| GPU index vs CPU index | 20.23x | 20.23x |
+| Check only vs CPU, 1 thread | 54.90x | 76.62x |
+| Check only vs CPU, 16 threads | 11.08x | 15.47x |
+| Measured total vs CPU 1-thread total | 16.43x | 17.00x |
+| Measured total vs CPU 16-thread-check total | 10.08x | 10.43x |
 
-The two-pass pipeline evaluates candidates twice but allocates only the exact
-violation output. The one-pass pipeline computes a geometry-free upper bound
-from cell occupancies, evaluates each candidate once, and uses a warp ballot so
-one lane reserves space for all violating lanes with one atomic. It selects a
-faster 32-bit counter when the candidate capacity fits and otherwise falls back
-to 64 bits.
+These are reference measurements, not portable performance promises. CPU and
+GPU clocks, power limits, thermals, toolkit versions, and input density can
+change the result materially.
 
-This trades additional output capacity for less traversal and geometry traffic.
-On dense or very coarse grids, candidate capacity can approach quadratic size
-and the append allocation can exhaust device memory even when the exact-size
-two-pass path would fit. Use `checkGpu()` when predictable output allocation is
-more important than comparing both pipelines.
+### Timing boundaries
 
-Both outputs are canonicalized, sorted, and checked for exact equality. The
-compatibility `checkGpu()` API retains the exact-size two-pass behavior; the
-command-line benchmark uses `compareGpuPipelines()`.
+The benchmark reports components so comparisons remain auditable:
 
-The prepared representation intentionally duplicates rectangle storage while
-the source `Layout` remains alive. A caller that does not need the brute-force
-oracle can release the source layout after building the grid.
+- Data generation is excluded from every CPU and GPU total.
+- CPU total is index construction plus checking. CPU checking includes thread
+  creation, traversal, output collection, and worker-result merging.
+- GPU measured total is host input validation, one raw host-to-device copy, one
+  device index build, average checker compute, and that checker's result
+  download.
+- GPU index time includes the allocations and scalar synchronization performed
+  inside index construction.
+- One-time CUDA initialization, the raw-input device allocation, checker
+  workspace allocation, checker warm-up, and final host-side result sorting are
+  excluded. CPU result sorting is excluded as well.
 
-The global maximum extent is also a limitation: a single very large rectangle
-can make the grid coarse. An adaptive grid or a hierarchy would be a better fit
-for highly heterogeneous real layouts.
+The benchmark is therefore a measured steady-state pipeline decomposition, not
+the wall-clock duration of the public function call.
 
-## Repository layout
+## Pipeline design
 
-| Path | Purpose |
+```mermaid
+flowchart LR
+    A[Raw Layout] -->|H2D rectangles| B[Maximum extent reduction]
+    B --> C[Cell keys + original IDs]
+    C --> D[CUB radix sort by cell]
+    D --> E[Run ends + inclusive-max scan]
+    E --> F[Ordered rectangles and cell metadata]
+    F --> G[Candidate-capacity reduction]
+    G --> H{Checker}
+    H --> I[Two-pass count / scan / write]
+    H --> J[Warp-aggregated append]
+    F -. grid ignored .-> K[Naive all-pairs baseline]
+```
+
+### GPU spatial-index construction
+
+Host-side index orchestration is isolated in `src/gpu_grid_builder.cu`, with
+its device kernels in `src/gpu_grid_kernels.cu`. Checking follows the same
+split between `src/gpu_checker.cu` and `src/gpu_checker_kernels.cu`.
+
+1. A block reduction finds the maximum rectangle extent with one global atomic
+   per block.
+2. One thread per rectangle computes its linear cell key and original ID.
+3. CUB radix-sorts `(cell key, original ID)` pairs using only the significant
+   key bits.
+4. Threads mark the end of each sorted cell run. An in-place inclusive maximum
+   scan fills offsets for occupied and empty cells alike.
+5. One thread per cell fills retained cell coordinates and counts the
+   geometry-free candidate capacity in the same pass. The builder also gathers
+   rectangles into cell order.
+6. A CUB reduction produces the exact candidate capacity used by warp-append
+   allocation. Retained cell coordinates avoid division during checking.
+
+The reference profile shows no single pathological construction kernel. Key
+generation took about 0.13 ms, radix-sort kernels about 0.71 ms in total,
+run-end marking plus offset scan about 0.15 ms, fused cell finalization about
+0.16 ms, and the reordered rectangle gather—the largest construction
+kernel—about 1.20 ms. The reported index time is higher because it deliberately
+includes construction allocations, launches, and synchronization.
+
+### Why the 3 x 3 neighborhood is sufficient
+
+The cell size is:
+
+```text
+maximum rectangle extent + indexed spacing
+```
+
+Rectangles are assigned by center. Under that invariant, rectangles whose
+assigned cells differ by at least two positions on either axis cannot violate
+the spacing rule. Each rectangle therefore visits only its cell and the eight
+neighbors. Requiring the second ordered index to be greater than the first
+visits every candidate pair exactly once.
+
+The final predicate computes the horizontal and vertical edge gaps and compares
+their squared Euclidean distance with `spacing²`. Its intermediate arithmetic
+is 64-bit, so valid 32-bit coordinates do not overflow the calculation.
+
+### Optimized checking pipelines
+
+The two-pass path first counts violations per rectangle, scans the counts, and
+then writes into an exactly sized output. It evaluates each candidate twice but
+keeps output memory predictable.
+
+The warp-append path evaluates each candidate once. A warp ballot groups all
+violating lanes at the current traversal position, and one lane reserves a
+contiguous output range with a single global atomic. It uses a 32-bit counter
+when the candidate capacity fits and otherwise uses 64 bits.
+
+For the reference input:
+
+| Workspace | Size |
+|---|---:|
+| GPU index-construction scratch | 43.989 MiB |
+| Two-pass checker | 20.530 MiB |
+| Warp-append checker/capacity | 27.380 MiB |
+
+Warp-append trades extra output capacity for one traversal. On dense or very
+coarse grids, candidate capacity can approach quadratic size and exhaust device
+memory even when exact-size two-pass output would fit. Use `checkGpu()` for the
+two-pass path when predictable output allocation matters more than comparing
+both algorithms.
+
+### Naive CUDA baseline
+
+The optional baseline gives each thread one rectangle, compares it with every
+later rectangle, and performs one global atomic append for every violation. It
+does not read the spatial grid and intentionally omits spatial pruning, scans,
+warp aggregation, and shared-memory tiling. It is useful for showing the
+algorithmic value of the index, not for large default inputs.
+
+The one-million-rectangle input contains nearly 500 billion pairs per
+repetition. Start with a smaller input:
+
+```bash
+./build/cudrc-mini 10000 5 10 16 42 --naive
+```
+
+For that input, the naive kernel evaluated all 49,995,000 pairs in 2.626 ms.
+Warp-append evaluated 35,511 spatial candidates in 0.026 ms, a 99.68x
+checker-level speedup, and both returned the same 6,758 violations. The complete
+small-input totals were 4.285 ms for naive and 1.675 ms for warp-append; fixed
+index-construction overhead dominates more strongly at this size.
+
+## Code map
+
+| Path | Responsibility |
 |---|---|
-| `include/gpu_drc/` | Public geometry, grid, CPU, and GPU interfaces |
-| `src/` | Grid construction, CPU checker, CUDA pipelines, and benchmark CLI |
-| `tests/` | CPU and optional GPU correctness tests |
-| `CMakeLists.txt` | C++17/CUDA build and CTest configuration |
+| `include/gpu_drc/types.hpp` | Rectangles, violations, grid storage, exact predicate |
+| `include/gpu_drc/spatial_query.hpp` | Shared CPU/GPU candidate traversal |
+| `src/geometry.cpp` | Layout generation, CPU grid construction, brute-force oracle |
+| `src/cpu_checker.cpp` | Serial and multithreaded CPU checking |
+| `src/gpu_grid_builder.cu` | Device-grid ownership and index-build orchestration |
+| `src/gpu_grid_kernels.cu` | Cell assignment, offset, gather, and candidate-count kernels |
+| `src/gpu_checker.cu` | Two-pass, warp-append, and naive pipeline orchestration |
+| `src/gpu_checker_kernels.cu` | Violation-count, write, append, and all-pairs kernels |
+| `src/main.cpp` | Benchmark, validation, and reporting |
+| `tests/` | CPU predicate/grid tests and physical-GPU pipeline tests |
+
+The public `Layout` overloads construct the index on the GPU. Overloads that
+accept an existing `SpatialGrid` remain available for applications that already
+own a prepared host grid.
 
 ## Build
 
-Requirements are CMake 3.24+, a C++17 compiler, the CUDA toolkit, and an NVIDIA
-GPU for CUDA execution. This checkout targets compute capability 7.5 by default;
-override it for another device.
+Requirements:
+
+- CMake 3.24 or newer
+- A C++17 compiler
+- NVIDIA CUDA Toolkit
+- An NVIDIA GPU and driver for execution
+
+The project targets compute capability 7.5 by default for the GTX 1650 Ti.
+Override `CMAKE_CUDA_ARCHITECTURES` for another GPU.
 
 ```bash
 cmake -S . -B build \
@@ -114,8 +246,8 @@ cmake -S . -B build \
 cmake --build build --parallel
 ```
 
-Omit `CUDA_ALLOW_UNSUPPORTED_COMPILER` when NVIDIA supports the selected host
-compiler.
+Omit `CUDA_ALLOW_UNSUPPORTED_COMPILER` when the installed CUDA toolkit supports
+the selected host compiler.
 
 ## Test
 
@@ -123,15 +255,18 @@ compiler.
 ctest --test-dir build --output-on-failure
 ```
 
-CPU geometry and grid tests run without a GPU device, although the CUDA toolkit
-is still required to configure this build. The GPU test is reported as skipped
-when no usable CUDA device is present. Both GPU pipelines compare their spatial
-result against a quadratic oracle on small inputs. Predicate coverage includes
-touching, exact-boundary, diagonal-distance, overlap, invalid-geometry, and
-extreme-coordinate overflow cases. GPU coverage includes empty output,
-zero-capacity, and dense cross-block compaction cases.
+The GPU test is reported as skipped when no usable CUDA device is visible. On a
+GPU, it compares both independently built grids and all three CUDA checkers with
+a quadratic oracle over small layouts. Coverage includes:
 
-Optional CUDA memory checking:
+- touching, overlap, exact-boundary, diagonal-distance, and overflow cases;
+- invalid geometry and argument rejection;
+- empty violation output and a one-rectangle zero-capacity grid;
+- long runs of empty grid cells;
+- dense output spanning many CUDA blocks;
+- deterministic randomized input.
+
+Optional CUDA checking:
 
 ```bash
 compute-sanitizer --tool memcheck --error-exitcode 99 \
@@ -140,43 +275,66 @@ compute-sanitizer --tool racecheck --error-exitcode 99 \
     ./build/cudrc_gpu_tests
 ```
 
-## Benchmark and profile
+## Run and profile
 
-```bash
-./build/cudrc-mini 1000000 5 20 16 42
+```text
+./build/cudrc-mini [rectangle_count] [spacing] [repetitions] [threads] [seed] [--naive]
 ```
 
-Arguments are rectangle count, minimum spacing, GPU repetitions, CPU threads,
-and random seed. The report prints two-pass and warp-append compute time, their
-speed ratio, and each pipeline's temporary device workspace.
+Defaults are one million rectangles, spacing 5, 20 CUDA repetitions, up to 16
+CPU threads, and seed 42.
+
+Nsight Systems gives the clearest end-to-end view:
 
 ```bash
-nsys profile --trace=cuda,osrt --stats=true \
+nsys profile --trace=cuda --sample=none --cpuctxsw=none \
     -o cudrc_timeline \
     ./build/cudrc-mini 1000000 5 1 16 42
+```
 
-ncu --set full \
-    --kernel-name regex:countViolations \
-    --launch-count 1 \
+Nsight Compute can inspect individual kernels when hardware-counter permission
+is enabled on the host:
+
+```bash
+ncu --set full --kernel-name regex:countViolations --launch-count 1 \
     -o cudrc_count \
     ./build/cudrc-mini 1000000 5 1 16 42
 
-ncu --set full \
-    --kernel-name regex:appendViolations \
-    --launch-count 1 \
+ncu --set full --kernel-name regex:appendViolations --launch-count 1 \
     -o cudrc_append \
     ./build/cudrc-mini 1000000 5 1 16 42
+
+ncu --set full --kernel-name regex:computeCellKeys --launch-count 1 \
+    -o cudrc_index_keys \
+    ./build/cudrc-mini 1000000 5 1 16 42
+
+ncu --set full --kernel-name regex:naiveAllPairs --launch-count 1 \
+    -o cudrc_naive \
+    ./build/cudrc-mini 10000 5 1 16 42 --naive
 ```
 
-The current reference traversal has only 3.59 candidates per rectangle, so
-shared-memory neighborhood tiling was not added without a denser real-layout
-benchmark to justify its synchronization and staging overhead.
+## Limitations
+
+- One layer, one minimum-spacing rule, and axis-aligned rectangles only.
+- The global maximum extent determines cell size; one very large rectangle can
+  make the grid too coarse. Adaptive or hierarchical indexing would better fit
+  highly heterogeneous real layouts.
+- The current implementation selects CUDA device 0 and supports at most
+  `2^32 - 1` rectangles; the cell count must be smaller than `2^32`.
+- Dense layouts can make candidate and output memory quadratic.
+- Reference timings depend on the generated input distribution and system power
+  state; benchmark representative production layouts before drawing broader
+  conclusions.
 
 ## References
 
 - [CUDA C++ Best Practices Guide](https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/)
 - [CUDA Programming Guide](https://docs.nvidia.com/cuda/cuda-programming-guide/)
+- [CUB `DeviceRadixSort`](https://nvidia.github.io/cccl/unstable/cub/api/structcub_1_1DeviceRadixSort.html)
 - [CUB `DeviceScan`](https://nvidia.github.io/cccl/unstable/cub/api/structcub_1_1DeviceScan.html)
+- [CUB `DeviceReduce`](https://nvidia.github.io/cccl/unstable/cub/api/structcub_1_1DeviceReduce.html)
 - [RayJoin: Fast and Precise Spatial Join (ICS 2024)](https://gengl.me/public/publications/ics24.pdf)
 - [GPU Accelerated Similarity Self-Join for Multi-Dimensional Data](https://arxiv.org/abs/1809.09930)
-- [CUDA Design Rule Checking paper (Espenshade and Romero, 2008)](https://halogenica.net/bin/tools/cuda-design-rule-checking/CUDA_DRC_Paper.pdf)
+- [CUDA Design Rule Checking (Espenshade and Romero, 2008)](https://halogenica.net/bin/tools/cuda-design-rule-checking/CUDA_DRC_Paper.pdf)
+
+Released under the [MIT License](LICENSE).
