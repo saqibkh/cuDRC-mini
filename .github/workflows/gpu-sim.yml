@@ -1,0 +1,92 @@
+name: CUDA on simulated H100
+
+# Optional, non-required check. The hosted runners have no GPU, so this builds
+# the project with CUDA and runs the CTest suite on a simulated NVIDIA H100
+# (https://github.com/pantheongpu/pantheonsim). A simulator cannot reproduce
+# hardware-specific behavior or timing, so it complements real-GPU testing and
+# does not replace it.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "src/**"
+      - "include/**"
+      - "tests/**"
+      - "CMakeLists.txt"
+      - ".github/workflows/gpu-sim.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  ctest:
+    name: CTest (CUDA 13.0, simulated H100)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          persist-credentials: false
+
+      - name: Set up the simulated GPU and CUDA toolkit
+        uses: pantheongpu/setup-pantheonsim@deff5781e8adfd83dec98dd5242dcbc96a564773 # v0.1.10
+        with:
+          gpu: nvidia/h100
+          cuda-toolkit: "13.0"
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build
+
+      # The simulator runs PTX only and needs a shared CUDA runtime, so the
+      # architecture is 90-virtual (compute_90 PTX) and cudart is shared.
+      - name: Configure
+        run: |
+          cmake -S . -B build -GNinja \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_CUDA_ARCHITECTURES=90-virtual \
+                -DCMAKE_CUDA_RUNTIME_LIBRARY=Shared
+
+      - name: Build
+        run: cmake --build build -j3
+
+      - name: Run CTest
+        run: |
+          timeout -s KILL 30m vgpu run --counters ctest --test-dir build --output-on-failure --timeout 900 \
+            > ctest.out 2> ctest.err || { cat ctest.out ctest.err; exit 1; }
+          cat ctest.out
+          echo "--- stderr (tail) ---"
+          tail -n 40 ctest.err
+          if grep -E 'VirtualGPU error|no CUDA-capable device|Not Run|Skipped|SKIPPED|skipped' ctest.out ctest.err; then
+            echo "The simulator reported an error or a test did not run."; exit 1
+          fi
+          grep -q 'Test *#[0-9]*: gpu_correctness .* Passed' ctest.out
+          grep -q '100% tests passed, 0 tests failed out of 3' ctest.out
+
+      # CTest hides the test's own output and exit code 77 (skip), so the GPU
+      # test is also run directly to prove that kernels ran on the device.
+      - name: Run the GPU test directly
+        run: |
+          timeout -s KILL 30m vgpu run --counters ./build/cudrc_gpu_tests \
+            > gpu.out 2> gpu.err || { cat gpu.out gpu.err; exit 1; }
+          cat gpu.out
+          echo "--- stderr (tail) ---"
+          tail -n 20 gpu.err
+          if grep -E 'VirtualGPU error|no CUDA-capable device|GPU test skipped|GPU test failure' gpu.out gpu.err; then
+            echo "The simulator reported an error or the test was skipped."; exit 1
+          fi
+          grep -q 'GPU spatial-index tests passed' gpu.out
+          n=$(grep -c '^\[vgpu\]\[counters\] ' gpu.err || true)
+          echo "device launches: $n"
+          if [ "$n" -lt 1 ]; then echo "No kernel ran on the simulated device."; exit 1; fi
